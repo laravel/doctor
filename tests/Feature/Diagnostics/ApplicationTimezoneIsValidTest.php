@@ -22,7 +22,7 @@ it('warns about a backward-compatible timezone identifier', function (string $ti
     expect($result->status->value)->toBe('warn')
         ->and($result->code)->toBe('application-timezone-is-valid.backward-compatible')
         ->and($result->summary)->toBe("The application timezone [{$timezone}] only exists for backward compatibility.")
-        ->and($result->remediation)->toBe('Use the location-based identifier for the region, such as America/New_York instead of US/Eastern.')
+        ->and($result->remediation)->toBe('Use the canonical region-based identifier instead (for example, America/New_York rather than US/Eastern, or UTC rather than GMT).')
         ->and($result->links)->toEqual([Link::to('PHP backward compatible timezones', 'https://www.php.net/manual/en/timezones.others.php')]);
 })->with([
     'region alias' => 'US/Eastern',

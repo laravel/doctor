@@ -29,7 +29,7 @@ class ApplicationTimezoneIsValid extends Diagnostic
             'valid' => 'The application has a valid timezone.',
             'backward-compatible' => Message::make(
                 summary: 'The application timezone [{timezone}] only exists for backward compatibility.',
-                remediation: 'Use the location-based identifier for the region, such as America/New_York instead of US/Eastern.',
+                remediation: 'Use the canonical region-based identifier instead (for example, America/New_York rather than US/Eastern, or UTC rather than GMT).',
             )->link(Link::to('PHP backward compatible timezones', 'https://www.php.net/manual/en/timezones.others.php')),
             'invalid' => Message::make(
                 summary: 'The application timezone [{timezone}] is not a valid PHP timezone.',
