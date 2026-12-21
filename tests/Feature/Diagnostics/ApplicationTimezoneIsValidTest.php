@@ -15,6 +15,11 @@ it('reports a missing application timezone', function (): void {
 });
 
 it('warns about a backward-compatible timezone identifier', function (string $timezone): void {
+    // Debian and Ubuntu ship most of these in the optional tzdata-legacy package, and PHP rejects them without it.
+    if (! in_array($timezone, timezone_identifiers_list(DateTimeZone::ALL_WITH_BC), true)) {
+        $this->markTestSkipped("The timezone [{$timezone}] is not installed on this system.");
+    }
+
     config(['app.timezone' => $timezone]);
 
     $result = (new ApplicationTimezoneIsValid)->check();
