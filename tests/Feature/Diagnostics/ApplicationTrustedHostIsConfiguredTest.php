@@ -1,23 +1,13 @@
 <?php
 
-use App\Models\User;
+use Illuminate\Contracts\Auth\MustVerifyEmail;
 use Illuminate\Contracts\Http\Kernel as HttpKernel;
+use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Http\Middleware\TrustHosts;
 use Illuminate\Routing\Middleware\ValidateSignature;
-use Illuminate\Routing\Route;
+use Illuminate\Support\Facades\Route;
 use Laravel\Doctor\Diagnostics\ApplicationTrustedHostIsConfigured;
 use Laravel\Doctor\Results\Status;
-
-function reenableTrustedHosts(): void
-{
-    TrustHosts::flushState();
-
-    $kernel = app(HttpKernel::class);
-    $kernel->setGlobalMiddleware(array_values(array_filter(
-        $kernel->getGlobalMiddleware(),
-        fn (mixed $middleware): bool => ! (is_string($middleware) && is_a($middleware, TrustHosts::class, true)),
-    )));
-}
 
 function enableTrustedHosts(array|callable|null $hosts = null, bool $subdomains = true, string $middleware = TrustHosts::class): void
 {
@@ -28,155 +18,125 @@ function enableTrustedHosts(array|callable|null $hosts = null, bool $subdomains 
     app(HttpKernel::class)->prependMiddleware($middleware);
 }
 
-function addSignedRoute(): void
+function addPasswordResetRoute(): void
 {
-    $router = app('router');
-    $route = new Route(['GET'], '/test', ['uses' => 'TestController@test']);
-    $route->middleware(ValidateSignature::class);
-    $router->getRoutes()->add($route);
+    Route::get('/reset/{token}', fn () => '')->name('password.reset');
+    Route::getRoutes()->refreshNameLookups();
 }
 
 beforeEach(function (): void {
-    reenableTrustedHosts();
+    TrustHosts::flushState();
+
+    $kernel = app(HttpKernel::class);
+    $kernel->setGlobalMiddleware(array_values(array_filter(
+        $kernel->getGlobalMiddleware(),
+        fn (mixed $middleware): bool => ! (is_string($middleware) && is_a($middleware, TrustHosts::class, true)),
+    )));
+
+    $this->app->detectEnvironment(fn (): string => 'production');
+    config(['auth.providers.users.model' => TrustedHostPlainUser::class]);
 });
 
-it('skips when no security-sensitive features are enabled', function (): void {
-    // Explicitly clear security-sensitive features
-    config([
-        'auth.passwords' => [],
-        'auth.providers.users.model' => null,
-    ]);
+it('skips outside production because trusted hosts are not enforced there', function (): void {
+    $this->app->detectEnvironment(fn (): string => 'local');
+    addPasswordResetRoute();
 
     $result = (new ApplicationTrustedHostIsConfigured)->check();
 
     expect($result->status)->toBe(Status::Skip)
-        ->and($result->summary)->toBe('Trusted host configuration is not required as no security-sensitive features are enabled.');
+        ->and($result->summary)->toBe('Trusted hosts are only enforced in production.');
 });
 
-it('passes when trusted host is configured and password reset is enabled', function (): void {
-    enableTrustedHosts(['example.com']);
-
-    // Access password broker to trigger binding
-    app('auth.password');
-
+it('skips when no password reset, email verification, or signed routes exist', function (): void {
     $result = (new ApplicationTrustedHostIsConfigured)->check();
 
-    expect($result->status)->toBe(Status::Pass)
-        ->and($result->summary)->toBe('Trusted host is configured for security-sensitive features.');
+    expect($result->status)->toBe(Status::Skip)
+        ->and($result->summary)->toBe('No password reset, email verification, or signed routes were found.');
 });
 
-it('warns when trusted host is not configured in local environment with password reset', function (): void {
-    $this->app->detectEnvironment(fn (): string => 'local');
-    reenableTrustedHosts();
+it('does not treat the default password broker config as password reset usage', function (): void {
+    expect(config('auth.passwords.users'))->not->toBeNull();
 
-    app('auth.password');
+    expect((new ApplicationTrustedHostIsConfigured)->check()->status)->toBe(Status::Skip);
+});
+
+it('warns when a password reset route exists without trusted hosts', function (): void {
+    addPasswordResetRoute();
 
     $result = (new ApplicationTrustedHostIsConfigured)->check();
 
     expect($result->status)->toBe(Status::Warn)
-        ->and($result->summary)->toBe('Trusted host is not configured while using password reset, email verification, or temporary signed URLs.');
+        ->and($result->summary)->toBe('Trusted hosts are not configured while using password reset, email verification, or signed URLs.')
+        ->and($result->links[0]->url)->toBe('https://laravel.com/docs/requests#configuring-trusted-hosts');
 });
 
-it('fails when trusted host is not configured in production with password reset', function (): void {
-    $this->app->detectEnvironment(fn (): string => 'production');
-    reenableTrustedHosts();
+it('warns when the user model implements MustVerifyEmail', function (): void {
+    config(['auth.providers.users.model' => TrustedHostVerifiedUser::class]);
 
-    app('auth.password');
-
-    $result = (new ApplicationTrustedHostIsConfigured)->check();
-
-    expect($result->status)->toBe(Status::Fail)
-        ->and($result->summary)->toBe('Trusted host must be configured in production while using password reset, email verification, or temporary signed URLs.');
+    expect((new ApplicationTrustedHostIsConfigured)->check()->status)->toBe(Status::Warn);
 });
 
-it('fails when trusted host is not configured in production with email verification', function (): void {
-    $this->app->detectEnvironment(fn (): string => 'production');
-    reenableTrustedHosts();
-    config([
-        'auth.providers.users.model' => User::class,
-    ]);
+it('warns when a route uses signed middleware', function (string $middleware): void {
+    Route::get('/signed', fn () => '')->middleware($middleware);
 
-    $result = (new ApplicationTrustedHostIsConfigured)->check();
+    expect((new ApplicationTrustedHostIsConfigured)->check()->status)->toBe(Status::Warn);
+})->with([
+    'alias' => 'signed',
+    'relative alias' => 'signed:relative',
+    'class' => ValidateSignature::class,
+    'subclass' => TrustedHostCustomValidateSignature::class,
+]);
 
-    expect($result->status)->toBe(Status::Fail);
-});
-
-it('fails when trusted host is not configured in production with signed URLs', function (): void {
-    $this->app->detectEnvironment(fn (): string => 'production');
-    reenableTrustedHosts();
-
-    addSignedRoute();
-
-    $result = (new ApplicationTrustedHostIsConfigured)->check();
-
-    expect($result->status)->toBe(Status::Fail);
-});
-
-it('passes when trusted host is configured as callable', function (): void {
-    enableTrustedHosts(fn () => ['example.com', 'another.com']);
-
-    app('auth.password');
+it('passes when trusted hosts are configured', function (array|Closure $hosts): void {
+    addPasswordResetRoute();
+    enableTrustedHosts($hosts);
 
     $result = (new ApplicationTrustedHostIsConfigured)->check();
 
     expect($result->status)->toBe(Status::Pass)
-        ->and($result->summary)->toBe('Trusted host is configured for security-sensitive features.');
-});
+        ->and($result->summary)->toBe('Trusted hosts are configured.');
+})->with([
+    'array' => [['example.com']],
+    'callable' => [fn () => fn () => ['example.com', 'another.com']],
+]);
 
-it('detects signed middleware in routes', function (): void {
-    $this->app->detectEnvironment(fn (): string => 'production');
-    reenableTrustedHosts();
-
-    addSignedRoute();
-
-    $result = (new ApplicationTrustedHostIsConfigured)->check();
-
-    expect($result->status)->toBe(Status::Fail)
-        ->and($result->summary)->toContain('must be configured');
-});
-
-it('passes when trust hosts middleware is enabled without explicit hosts', function (): void {
+it('passes when the middleware is enabled and falls back to the app url', function (): void {
+    addPasswordResetRoute();
     config(['app.url' => 'https://example.com']);
     enableTrustedHosts();
 
-    app('auth.password');
-
-    $result = (new ApplicationTrustedHostIsConfigured)->check();
-
-    expect($result->status)->toBe(Status::Pass);
+    expect((new ApplicationTrustedHostIsConfigured)->check()->status)->toBe(Status::Pass);
 });
 
-it('passes when a subclass of trust hosts middleware is registered', function (): void {
-    enableTrustedHosts(['example.com'], middleware: CustomTrustHosts::class);
+it('passes when a subclass of the trust hosts middleware is registered', function (): void {
+    addPasswordResetRoute();
+    enableTrustedHosts(['example.com'], middleware: TrustedHostCustomTrustHosts::class);
 
-    app('auth.password');
-
-    $result = (new ApplicationTrustedHostIsConfigured)->check();
-
-    expect($result->status)->toBe(Status::Pass);
+    expect((new ApplicationTrustedHostIsConfigured)->check()->status)->toBe(Status::Pass);
 });
 
-it('fails when hosts are set but the middleware is not registered', function (): void {
-    $this->app->detectEnvironment(fn (): string => 'production');
+it('warns when hosts are set but the middleware is not registered', function (): void {
+    addPasswordResetRoute();
     TrustHosts::at(['example.com']);
 
-    app('auth.password');
-
-    $result = (new ApplicationTrustedHostIsConfigured)->check();
-
-    expect($result->status)->toBe(Status::Fail);
+    expect((new ApplicationTrustedHostIsConfigured)->check()->status)->toBe(Status::Warn);
 });
 
-it('fails when middleware is enabled but no host pattern can be resolved', function (): void {
-    $this->app->detectEnvironment(fn (): string => 'production');
+it('warns when the middleware is enabled but no host pattern resolves', function (): void {
+    addPasswordResetRoute();
     config(['app.url' => '']);
     enableTrustedHosts();
 
-    app('auth.password');
-
-    $result = (new ApplicationTrustedHostIsConfigured)->check();
-
-    expect($result->status)->toBe(Status::Fail);
+    expect((new ApplicationTrustedHostIsConfigured)->check()->status)->toBe(Status::Warn);
 });
 
-class CustomTrustHosts extends TrustHosts {}
+class TrustedHostCustomTrustHosts extends TrustHosts {}
+
+class TrustedHostCustomValidateSignature extends ValidateSignature {}
+
+class TrustedHostPlainUser extends Authenticatable {}
+
+class TrustedHostVerifiedUser extends Authenticatable implements MustVerifyEmail
+{
+    use Illuminate\Auth\MustVerifyEmail;
+}

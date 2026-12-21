@@ -2,16 +2,19 @@
 
 namespace Laravel\Doctor\Diagnostics;
 
-use Exception;
-use Illuminate\Auth\MustVerifyEmail;
+use Illuminate\Contracts\Auth\MustVerifyEmail;
 use Illuminate\Contracts\Http\Kernel as HttpKernel;
 use Illuminate\Http\Middleware\TrustHosts;
 use Illuminate\Routing\Middleware\ValidateSignature;
+use Illuminate\Routing\Route;
+use Illuminate\Support\Facades\Route as RouteFacade;
+use Illuminate\Support\Str;
 use Laravel\Doctor\Diagnostic;
 use Laravel\Doctor\EnvironmentMode;
 use Laravel\Doctor\Results\DiagnosticResult;
 use Laravel\Doctor\Results\Link;
 use Laravel\Doctor\Results\Message;
+use Throwable;
 
 class ApplicationTrustedHostIsConfigured extends Diagnostic
 {
@@ -27,16 +30,13 @@ class ApplicationTrustedHostIsConfigured extends Diagnostic
     protected function messages(): array
     {
         return [
-            'configured' => 'Trusted host is configured for security-sensitive features.',
-            'not-required' => 'Trusted host configuration is not required as no security-sensitive features are enabled.',
-            'not-configured-local' => Message::make(
-                summary: 'Trusted host is not configured while using password reset, email verification, or temporary signed URLs.',
-                remediation: 'Configure trusted hosts in middleware.php or disable security-sensitive features if not needed.',
-            )->link(Link::docs('middleware', 'trust-hosts')),
-            'not-configured-production' => Message::make(
-                summary: 'Trusted host must be configured in production while using password reset, email verification, or temporary signed URLs.',
-                remediation: 'Configure trusted hosts in middleware.php to prevent host header attacks.',
-            )->link(Link::docs('middleware', 'trust-hosts')),
+            'configured' => 'Trusted hosts are configured.',
+            'not-production' => 'Trusted hosts are only enforced in production.',
+            'not-required' => 'No password reset, email verification, or signed routes were found.',
+            'not-configured' => Message::make(
+                summary: 'Trusted hosts are not configured while using password reset, email verification, or signed URLs.',
+                remediation: 'Make sure your web server only accepts your application\'s hostnames, or call $middleware->trustHosts() in bootstrap/app.php.',
+            )->link(Link::docs('requests', 'configuring-trusted-hosts')),
         ];
     }
 
@@ -45,28 +45,27 @@ class ApplicationTrustedHostIsConfigured extends Diagnostic
      */
     public function check(): DiagnosticResult
     {
-        if (! $this->usesSecuritySensitiveFeatures()) {
+        // TrustHosts is a no-op outside production, so there is nothing to enforce locally.
+        if (! EnvironmentMode::current()->isProduction()) {
+            return $this->skip('not-production');
+        }
+
+        if (! $this->usesPasswordReset() && ! $this->usesEmailVerification() && ! $this->usesSignedRoutes()) {
             return $this->skip('not-required');
         }
 
-        if ($this->trustedHostIsConfigured()) {
+        if ($this->trustedHostsAreConfigured()) {
             return $this->pass('configured');
         }
 
-        if (EnvironmentMode::current()->isProduction()) {
-            return $this->fail('not-configured-production');
-        }
-
-        return $this->warn('not-configured-local');
+        // Most hosts filter the Host header at the web server, which we cannot see, so this is a warning.
+        return $this->warn('not-configured');
     }
 
     /**
-     * Determine if trusted host is configured.
-     *
-     * The TrustHosts middleware must be registered in the global middleware
-     * stack and must resolve to at least one usable host pattern.
+     * Determine if the TrustHosts middleware is registered with at least one host pattern.
      */
-    private function trustedHostIsConfigured(): bool
+    private function trustedHostsAreConfigured(): bool
     {
         try {
             $kernel = app(HttpKernel::class);
@@ -75,138 +74,48 @@ class ApplicationTrustedHostIsConfigured extends Diagnostic
                 return false;
             }
 
-            $middleware = $kernel->getGlobalMiddleware();
-
-            if (! is_array($middleware)) {
-                return false;
-            }
-
-            foreach ($middleware as $class) {
-                if (is_string($class) && is_a($class, TrustHosts::class, true)) {
-                    $instance = app($class);
-
-                    return array_filter($instance->hosts()) !== [];
+            foreach ($kernel->getGlobalMiddleware() as $middleware) {
+                if (is_string($middleware) && is_a($middleware, TrustHosts::class, true)) {
+                    return array_filter(app($middleware)->hosts()) !== [];
                 }
             }
-
-            return false;
-        } catch (Exception) {
-            return false;
+        } catch (Throwable) {
+            //
         }
+
+        return false;
     }
 
     /**
-     * Determine if the application uses security-sensitive features.
-     */
-    private function usesSecuritySensitiveFeatures(): bool
-    {
-        return $this->usesPasswordReset() || $this->usesEmailVerification() || $this->usesSignedUrls();
-    }
-
-    /**
-     * Determine if password reset is enabled by checking for configured password brokers.
+     * Determine if the application registers a password reset route.
      */
     private function usesPasswordReset(): bool
     {
-        try {
-            $brokers = config('auth.passwords');
-
-            if (! is_array($brokers) || empty($brokers)) {
-                return false;
-            }
-
-            foreach ($brokers as $broker) {
-                if (is_array($broker) && isset($broker['provider'])) {
-                    $provider = $broker['provider'];
-                    if (is_string($provider) && config("auth.providers.{$provider}") !== null) {
-                        return true;
-                    }
-                }
-            }
-
-            return false;
-        } catch (Exception) {
-            return false;
-        }
+        return RouteFacade::has('password.reset');
     }
 
     /**
-     * Determine if email verification is enabled by checking User model's MustVerifyEmail trait.
+     * Determine if the user model opts in to email verification.
      */
     private function usesEmailVerification(): bool
     {
-        try {
-            $model = config('auth.providers.users.model');
+        $model = config('auth.providers.users.model');
 
-            if (! is_string($model) || $model === '' || ! class_exists($model)) {
-                return false;
-            }
-
-            $traits = class_uses($model) ?: [];
-
-            return isset($traits[MustVerifyEmail::class]);
-        } catch (Exception) {
-            return false;
-        }
+        return is_string($model) && is_subclass_of($model, MustVerifyEmail::class);
     }
 
     /**
-     * Determine if temporary signed URLs are used by inspecting routes.
+     * Determine if any route validates URL signatures.
      */
-    private function usesSignedUrls(): bool
+    private function usesSignedRoutes(): bool
     {
-        try {
-            $router = app('router');
-
-            if (! is_object($router) || ! method_exists($router, 'getRoutes')) {
-                return false;
-            }
-
-            $routes = $router->getRoutes();
-            if (! is_iterable($routes)) {
-                return false;
-            }
-
-            foreach ($routes as $route) {
-                if (! is_object($route) || ! method_exists($route, 'middleware') || ! method_exists($route, 'gatherMiddleware')) {
-                    continue;
-                }
-
-                $middleware = array_merge(
-                    is_array($route->middleware()) ? $route->middleware() : [],
-                    is_array($route->gatherMiddleware()) ? $route->gatherMiddleware() : []
-                );
-
-                foreach ($middleware as $m) {
-                    if ($this->isValidateSignatureMiddleware($m)) {
-                        return true;
-                    }
-                }
-            }
-
-            return false;
-        } catch (Exception) {
-            return false;
-        }
-    }
-
-    /**
-     * Check if middleware matches ValidateSignature.
-     */
-    private function isValidateSignatureMiddleware(mixed $middleware): bool
-    {
-        if ($middleware instanceof ValidateSignature) {
-            return true;
-        }
-
-        if (! is_string($middleware) && ! is_object($middleware)) {
-            return false;
-        }
-
-        $middlewareClass = is_string($middleware) ? $middleware : $middleware::class;
-
-        return $middlewareClass === ValidateSignature::class ||
-               $middlewareClass === 'signed' ||
-               str_ends_with((string) $middlewareClass, 'ValidateSignature');
+        return collect(RouteFacade::getRoutes()->getRoutes())->contains(
+            fn (Route $route): bool => collect($route->gatherMiddleware())->contains(
+                fn (mixed $middleware): bool => is_string($middleware) && (
+                    Str::before($middleware, ':') === 'signed'
+                    || is_a(Str::before($middleware, ':'), ValidateSignature::class, true)
+                ),
+            ),
+        );
     }
 }
