@@ -2,6 +2,7 @@
 
 namespace Laravel\Doctor\Diagnostics;
 
+use Illuminate\Contracts\Process\ProcessResult;
 use Illuminate\Support\Facades\Process;
 use Laravel\Doctor\Contracts\Fixable;
 use Laravel\Doctor\Diagnostic;
@@ -9,6 +10,7 @@ use Laravel\Doctor\Results\DiagnosticResult;
 use Laravel\Doctor\Results\FixResult;
 use Laravel\Doctor\Results\Message;
 use Laravel\Doctor\Support\Composer;
+use ReflectionClass;
 
 class ComposerAutoloadIsValid extends Diagnostic implements Fixable
 {
@@ -60,7 +62,7 @@ class ComposerAutoloadIsValid extends Diagnostic implements Fixable
             '--no-interaction',
         ]);
 
-        if ($process->successful()) {
+        if ($process->successful() || $this->onlyInternalClassesAreAmbiguous($process)) {
             return $this->pass('valid');
         }
 
@@ -83,11 +85,37 @@ class ComposerAutoloadIsValid extends Diagnostic implements Fixable
             '--no-interaction',
         ]);
 
-        if (! $process->successful()) {
+        if (! $process->successful() && ! $this->onlyInternalClassesAreAmbiguous($process)) {
             return $this->fixFailed('regeneration-failed')
                 ->withDetails(trim($process->errorOutput() !== '' ? $process->errorOutput() : $process->output()));
         }
 
         return $this->fixed('regenerated');
+    }
+
+    /**
+     * Determine if Composer only failed because of ambiguous classes that are built into PHP.
+     *
+     * PHP never autoloads its own classes, so it does not matter which polyfill Composer picks.
+     */
+    private function onlyInternalClassesAreAmbiguous(ProcessResult $process): bool
+    {
+        // Composer exits with 2 for ambiguous classes, and with 1 when there are also PSR violations.
+        if ($process->exitCode() !== 2) {
+            return false;
+        }
+
+        preg_match_all('/Ambiguous class resolution, "([^"]+)"/', $process->errorOutput().$process->output(), $matches);
+
+        return $matches[1] !== [] && collect($matches[1])->every(fn (string $class): bool => $this->isInternalClass($class));
+    }
+
+    /**
+     * Determine if the given class is built into PHP.
+     */
+    private function isInternalClass(string $class): bool
+    {
+        return (class_exists($class, false) || interface_exists($class, false))
+            && (new ReflectionClass($class))->isInternal();
     }
 }

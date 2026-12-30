@@ -47,6 +47,66 @@ it('checks Composer autoload validity with a strict dry run', function (): void 
         ->and($result->remediation)->toBe('Regenerate Composer autoload files with `composer dump-autoload`.');
 });
 
+function doctor_composer_autoload_fake_result(int $exitCode, string ...$lines): void
+{
+    $basePath = doctor_composer_autoload_base_path();
+    mkdir($basePath.'/vendor');
+    file_put_contents($basePath.'/composer.json', '{}');
+    file_put_contents($basePath.'/vendor/autoload.php', '<?php');
+
+    app()->setBasePath($basePath);
+
+    Process::fake([
+        '*' => Process::result(errorOutput: implode("\n", $lines), exitCode: $exitCode),
+    ]);
+}
+
+it('passes when only classes built into PHP are ambiguous', function (): void {
+    doctor_composer_autoload_fake_result(2,
+        'Warning: Ambiguous class resolution, "Stringable" was found in both "a.php" and "b.php", the first will be used.',
+        'Warning: Ambiguous class resolution, "ValueError" was found 3x: in "a.php", "b.php" and "c.php", the first will be used.',
+    );
+
+    expect((new ComposerAutoloadIsValid)->check()->status->value)->toBe('pass');
+});
+
+it('fails when a class that is not built into PHP is ambiguous', function (): void {
+    doctor_composer_autoload_fake_result(2,
+        'Warning: Ambiguous class resolution, "Stringable" was found in both "a.php" and "b.php", the first will be used.',
+        'Warning: Ambiguous class resolution, "App\Models\Invoice" was found in both "a.php" and "b.php", the first will be used.',
+    );
+
+    $result = (new ComposerAutoloadIsValid)->check();
+
+    expect($result->status->value)->toBe('fail')
+        ->and($result->details)->toContain('App\Models\Invoice');
+});
+
+it('fails when the ambiguous classes cannot be determined', function (): void {
+    doctor_composer_autoload_fake_result(2, 'Something went wrong.');
+
+    expect((new ComposerAutoloadIsValid)->check()->status->value)->toBe('fail');
+});
+
+it('fails on PSR-4 violations when only classes built into PHP are ambiguous', function (): void {
+    doctor_composer_autoload_fake_result(1,
+        'Warning: Ambiguous class resolution, "Stringable" was found in both "a.php" and "b.php", the first will be used.',
+        'Class App\Foo located in ./app/Bar.php does not comply with psr-4 autoloading standard.',
+    );
+
+    expect((new ComposerAutoloadIsValid)->check()->status->value)->toBe('fail');
+});
+
+it('fixes autoload files when only classes built into PHP are ambiguous', function (): void {
+    doctor_composer_autoload_fake_result(2,
+        'Warning: Ambiguous class resolution, "Stringable" was found in both "a.php" and "b.php", the first will be used.',
+    );
+
+    $fix = (new ComposerAutoloadIsValid)->fix(DiagnosticResult::fail('autoload'));
+
+    expect($fix->status->value)->toBe('pass');
+});
+
 it('regenerates Composer autoload files when fixed', function (): void {
     $basePath = doctor_composer_autoload_base_path();
     file_put_contents($basePath.'/composer.json', '{}');
